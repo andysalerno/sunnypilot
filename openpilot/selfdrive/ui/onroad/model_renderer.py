@@ -132,6 +132,10 @@ class ModelRenderer(Widget, ChevronMetrics, ModelRendererSP):
     self._draw_lane_lines()
     self._draw_path()
     self.blendful.draw(self._rect)
+    self.readonly_radar_tracks.draw(
+      self._rect, self._map_to_screen, self._path.raw_points,
+      self._path_offset_z, self._camera_offset, self._draw_offset(),
+    )
 
     if render_lead_indicator and radar_state:
       self._draw_lead_indicator()
