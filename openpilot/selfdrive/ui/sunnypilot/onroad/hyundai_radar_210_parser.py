@@ -162,8 +162,9 @@ def decode_radar_210_frame(address: int, data: bytes | bytearray, bus: int = 0) 
     word = int.from_bytes(data[kin:kin + 8], "little")
     d_rel = (word & 0xFFF) * 0.05
     # LAT_DIST is treated as left-positive (matching openpilot yRel, supported
-    # by +0.991/+0.993 corner-radar correlation in SIGNALS.md; confirm visually
-    # on-car that targets in the left lane draw left of the path).
+    # by +0.991/+0.993 corner-radar correlation in
+    # sunnypilot/sunnypilot@ccnc-port-radar-tracks:tools/radar/SIGNALS.md;
+    # confirm visually on-car that targets in the left lane draw left of path).
     y_rel = _sign_extend((word >> 12) & 0xFFF, 12) * 0.05
     v_rel = _sign_extend((word >> 24) & 0x3FFF, 14) * 0.01
 
@@ -279,9 +280,10 @@ class HyundaiRadar210Tracker:
     `|y_rel| <= max_abs_y`.
 
     Prioritizes same-direction moving/stopped tracks (`MOTION_MOVING`,
-    `MOTION_STOPPED` — excluding `MOTION_ONCOMING`) over stationary roadside
-    clutter, preferring measured over coasted tracks, and falls back to the
-    closest stationary/unknown in-lane track when none are moving.
+    `MOTION_STOPPED`) and closing stationary in-lane tracks (`MOTION_STATIONARY`
+    with `v_rel < -0.5` m/s, since detailed 0x210 reports stopped cars as
+    `STATIONARY` — excluding `MOTION_ONCOMING`), preferring measured over
+    coasted tracks, and falls back to any remaining in-lane track otherwise.
     """
     if path_y_at_x is not None:
       in_lane = [
@@ -294,7 +296,11 @@ class HyundaiRadar210Tracker:
     if not in_lane:
       return None
 
-    dynamic = [t for t in in_lane if t.motion_state in (MOTION_MOVING, MOTION_STOPPED)]
-    candidates = dynamic or in_lane
+    priority = [
+      t for t in in_lane
+      if t.motion_state in (MOTION_MOVING, MOTION_STOPPED)
+      or (t.motion_state == MOTION_STATIONARY and t.v_rel < -0.5)
+    ]
+    candidates = priority or in_lane
     measured = [t for t in candidates if not t.is_coasted]
     return min(measured or candidates, key=lambda t: t.d_rel)

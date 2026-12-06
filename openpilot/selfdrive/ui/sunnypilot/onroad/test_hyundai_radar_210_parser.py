@@ -189,6 +189,9 @@ class TestHyundaiRadar210Parser(unittest.TestCase):
 
   def test_primary_in_lane_priority_and_stationary_fallback(self):
     tracker = HyundaiRadar210Tracker(preferred_bus=0)
+    # Detailed 0x210 reports stopped cars as STATIONARY: a closer closing
+    # in-lane stationary track (20m, v_rel=-15 m/s) beats a farther moving
+    # track (35m), while oncoming (15m) and adjacent-lane (12m, y=3.6) are skipped.
     f_mixed = _build_tracker_fixture(
       0x210,
       slot0=dict(state=STATE_MEASURED, motion_state=MOTION_MOVING, d_rel=35.0, y_rel=0.5, v_rel=-2.0),
@@ -202,30 +205,40 @@ class TestHyundaiRadar210Parser(unittest.TestCase):
     tracker.update_message(0x210, f_mixed, bus=0, pkt_ts=1.0)
     tracker.update_message(0x211, f_oncoming_and_adjacent, bus=0, pkt_ts=1.0)
 
-    tracks = tracker.active_tracks(1.05)
-    # Prefers same-direction moving (35m) over closer stationary clutter (20m) and oncoming (15m);
-    # HUD pill explicitly tags this with its motion class ("M").
-    primary = tracker.primary_in_lane_track(tracks)
+    primary = tracker.primary_in_lane_track(tracker.active_tracks(1.05))
+    assert primary is not None
+    self.assertAlmostEqual(primary.d_rel, 20.0, places=2)
+    self.assertEqual(primary.motion_tag, "S")
+
+    # Non-closing stationary track (v_rel=0.0, e.g. ego stopped) still yields to
+    # a moving same-direction track ahead, while MOTION_STOPPED is prioritized.
+    t2 = HyundaiRadar210Tracker(preferred_bus=0)
+    f_non_closing = _build_tracker_fixture(
+      0x210,
+      slot0=dict(state=STATE_MEASURED, motion_state=MOTION_MOVING, d_rel=35.0, y_rel=0.5, v_rel=2.0),
+      slot1=dict(state=STATE_MEASURED, motion_state=MOTION_STATIONARY, d_rel=18.0, y_rel=0.1, v_rel=0.0),
+    )
+    t2.update_message(0x210, f_non_closing, bus=0, pkt_ts=1.0)
+    primary = t2.primary_in_lane_track(t2.active_tracks(1.05))
     assert primary is not None
     self.assertAlmostEqual(primary.d_rel, 35.0, places=2)
     self.assertEqual(primary.motion_tag, "M")
 
-    # MOTION_STOPPED is prioritized alongside MOTION_MOVING
     f_stopped = _build_tracker_fixture(
       0x212,
       slot0=dict(state=STATE_MEASURED, motion_state=MOTION_STOPPED, d_rel=24.0, y_rel=0.0, v_rel=-10.0),
     )
-    tracker.update_message(0x212, f_stopped, bus=0, pkt_ts=1.06)
-    primary = tracker.primary_in_lane_track(tracker.active_tracks(1.06))
+    t2.update_message(0x212, f_stopped, bus=0, pkt_ts=1.06)
+    primary = t2.primary_in_lane_track(t2.active_tracks(1.06))
     assert primary is not None
     self.assertAlmostEqual(primary.d_rel, 24.0, places=2)
     self.assertEqual(primary.motion_tag, "ST")
 
-    # Stationary-only fallback returns closest stationary track tagged "S"
+    # Non-closing stationary-only fallback still returns the closest in-lane track
     stat_tracker = HyundaiRadar210Tracker(preferred_bus=0)
     f_stat = _build_tracker_fixture(
       0x210,
-      slot0=dict(state=STATE_MEASURED, motion_state=MOTION_STATIONARY, d_rel=22.0, y_rel=0.1, v_rel=-10.0),
+      slot0=dict(state=STATE_MEASURED, motion_state=MOTION_STATIONARY, d_rel=22.0, y_rel=0.1, v_rel=0.0),
     )
     stat_tracker.update_message(0x210, f_stat, bus=0, pkt_ts=2.0)
     primary = stat_tracker.primary_in_lane_track(stat_tracker.active_tracks(2.05))

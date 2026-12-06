@@ -109,7 +109,10 @@ class ReadOnlyRadarTracksRenderer:
     if not ui_state.started:
       return False
 
-    cp = ui_state.sm["carParams"] if ui_state.received_since_started("carParams") else None
+    # Prefer live sm["carParams"] once received; fall back to cached ui_state.CP
+    # because card only re-publishes carParams every 50 s and a mid-drive UI
+    # restart (or missed frame 0) would otherwise delay activation up to 50 s.
+    cp = ui_state.sm["carParams"] if ui_state.received_since_started("carParams") else ui_state.CP
     preferred_bus = _preferred_bus_from_cp(cp)
     if preferred_bus is None:
       return False
@@ -186,8 +189,12 @@ class ReadOnlyRadarTracksRenderer:
         raw_pkt = can_sock.receive()
         if raw_pkt is None:
           continue
-        # While offroad, discard raw bytes cheaply without deserializing so no
-        # backlog accumulates in the 10 MB `can` queue across pauses.
+        # Keep this single socket open across offroad pauses rather than closing
+        # and reopening per drive (SubSocket::~SubSocket never decrements msgq's
+        # NUM_READERS=25 counter, so reopening would eventually trigger evict-all).
+        # The thread wakes at pandad's ~100 Hz can cadence while parked, but
+        # discarding raw bytes without capnp deserialization is negligible CPU
+        # and prevents any backlog from building in the 10 MB `can` queue.
         if not ui_state.started:
           continue
         self._process_raw_can_packet(raw_pkt, _boottime_s())
@@ -274,7 +281,7 @@ class ReadOnlyRadarTracksRenderer:
         return
 
       snap_ts, tracks, primary = self._last_pill_state
-      if (_boottime_s() - snap_ts) > HyundaiRadar210Tracker.STREAM_TIMEOUT_S:
+      if (_boottime_s() - snap_ts) > HyundaiRadar210Tracker.TRACK_TIMEOUT_S:
         return
 
       if self._font is None:
