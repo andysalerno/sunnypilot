@@ -279,6 +279,11 @@ class AugmentedRoadView(CameraView):
     self._driver_state_renderer.set_warning(warning and event in DM_ALERTS and (ui_state.status != UIStatus.DISENGAGED or ui_state.always_on_dm))
     self._alert_renderer.render(self._content_rect)
     self._hud_renderer.render(self._content_rect)
+    if alert_to_render is None:
+      self._model_renderer.readonly_radar_tracks.draw_status_pill(
+        self._content_rect,
+        right_inset=52 if not show_navigation else 14,
+      )
 
     if not show_navigation:
       self._confidence_ball.set_hidden(alert_to_render is not None and not not_animating_out)

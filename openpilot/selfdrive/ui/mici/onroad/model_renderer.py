@@ -166,6 +166,7 @@ class ModelRenderer(BaseModelRenderer, ModelRendererSP):
     self._draw_path()
     if self._visible > 1e-2:
       self.blendful.draw(self._rect)
+    self.readonly_radar_tracks.draw_tracks(self)
 
     if render_lead_indicator:
       self._update_lead_bars(sm, available)
