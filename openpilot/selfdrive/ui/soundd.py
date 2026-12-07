@@ -15,6 +15,10 @@ from openpilot.system import micd
 from openpilot.common.hardware import HARDWARE
 
 from openpilot.sunnypilot.selfdrive.ui.quiet_mode import QuietMode
+from openpilot.selfdrive.ui.sunnypilot.onroad.model_stop_detector import (
+  ModelStopDetector,
+  extract_lead_distances,
+)
 
 SAMPLE_RATE = 48000
 SAMPLE_BUFFER = 4096 # (approx 100ms)
@@ -92,6 +96,8 @@ class Soundd(QuietMode):
     self.pending_stop = False
 
     self.spl_filter_weighted = FirstOrderFilter(0, 2.5, FILTER_DT, initialized=False)
+    self._model_stop_detector = ModelStopDetector()
+    self._model_stop_error_logged = False
 
   def load_sounds(self):
     self.loaded_sounds: dict[int, np.ndarray] = {}
@@ -180,12 +186,40 @@ class Soundd(QuietMode):
     sd._initialize()
     return sd.OutputStream(channels=1, samplerate=SAMPLE_RATE, callback=self.callback, blocksize=SAMPLE_BUFFER)
 
+  def _update_model_stop_chime(self, sm) -> None:
+    """Play a single soft chime when the driving model commits to a non-lead stop.
+
+    Strictly lower priority than any selfdriveState alert: only triggers when
+    no other alert is active, and any real alert immediately interrupts it.
+    """
+    try:
+      if not sm.alive['modelV2'] or not sm.alive['carState']:
+        self._model_stop_detector.reset()
+        return
+
+      model = sm['modelV2']
+      radar_state = sm['radarState'] if sm.valid['radarState'] else None
+      state = self._model_stop_detector.update(
+        vx=model.velocity.x,
+        px=model.position.x,
+        model_updated=sm.updated['modelV2'],
+        v_ego=sm['carState'].vEgo,
+        lead_distances=extract_lead_distances(model, radar_state),
+        now=time.monotonic(),
+      )
+      if state.should_chime and self.current_alert == AudibleAlert.none:
+        self.update_alert(AudibleAlertSP.promptSingleLow)
+    except Exception:
+      if not self._model_stop_error_logged:
+        self._model_stop_error_logged = True
+        cloudlog.exception("soundd model stop chime failed")
+
   def soundd_thread(self):
     # sounddevice must be imported after forking processes
     import sounddevice as sd
     micd.patch_sounddevice(sd)
 
-    sm = messaging.SubMaster(['selfdriveState', 'selfdriveStateSP', 'soundPressure'])
+    sm = messaging.SubMaster(['selfdriveState', 'selfdriveStateSP', 'soundPressure', 'modelV2', 'carState', 'radarState'])
 
     with self.get_stream(sd) as stream:
       rk = Ratekeeper(20)
@@ -203,6 +237,7 @@ class Soundd(QuietMode):
             self.current_volume = self.calculate_volume(float(self.spl_filter_weighted.x))
 
         self.get_audible_alert(sm)
+        self._update_model_stop_chime(sm)
 
         # Ramp up immediate warning sounds over 4s
         if self.current_alert in RAMP_ALERTS:
