@@ -1,6 +1,10 @@
 """
 Read-only detector for E2E driving-model planned stops (e.g. red lights, stop signs).
 
+Kept in a neutral, UI-free stdlib-only module so both `soundd` (the safety-alert
+audio daemon) and the onroad HUD can share it without pulling UI/raylib imports
+into `soundd`.
+
 Inspects `modelV2` trajectory velocity/position alongside lead detections from
 `radarState` and `modelV2.leadsV3` to determine when the neural driving model
 plans a non-lead stop ahead. Works identically regardless of whether openpilot
@@ -8,9 +12,9 @@ longitudinal control is enabled or disabled (manual, stock ACC, or alpha long)
 and never touches any control-path code.
 
 Note: The neural driving model does not output explicit "stop sign" or "red
-light" labels—it outputs a planned trajectory. This detector therefore signals
-"model plans to stop ahead with no lead vehicle", which fires for red lights,
-stop signs, and other non-lead stops.
+light" labels—it outputs a planned trajectory. This heuristic signals only that
+the model plans to stop ahead with no lead vehicle; it may appear late at
+highway speed (e.g. 50 m at 20 m/s requires ~4 m/s^2 braking) or not at all.
 """
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -18,12 +22,12 @@ import math
 import os
 from pathlib import Path
 
-STOP_SPEED_MS = 1.0                 # m/s planned velocity threshold considered a stop
+STOP_SPEED_MS = 1.0                   # m/s planned velocity threshold considered a stop
 STOP_APPEAR_DISTANCE_M = (8.0, 50.0)  # m ahead to initially surface a planned stop
-STOP_LEAD_MARGIN_M = 15.0           # m buffer so stopping behind a lead doesn't trigger
-RADAR_TO_CAMERA_M = 1.52            # front-bumper radar to camera frame offset
-MIN_ARM_SPEED_MS = 2.5              # m/s (~5.6 mph) minimum ego speed to initially trigger
-CHIME_COOLDOWN_S = 6.0              # s minimum interval between stop chimes
+STOP_LEAD_MARGIN_M = 15.0             # m buffer (camera frame) so stopping behind a lead doesn't trigger
+RADAR_TO_CAMERA_M = 1.52              # front-bumper radar to camera frame offset
+MIN_ARM_SPEED_MS = 2.5                # m/s (~5.6 mph) minimum ego speed to initially trigger
+CHIME_COOLDOWN_S = 6.0                # s minimum interval between stop chimes
 
 _PLANNING_TAU_S = 0.3
 _BEHIND_LEAD_TAU_S = 0.3
@@ -50,23 +54,46 @@ def stop_prediction_alert_path() -> Path:
 
 
 def is_stop_prediction_alert_enabled(path: Path | None = None) -> bool:
-  """Return whether Stop Prediction Alert is enabled (defaults to True)."""
+  """Return whether Stop Prediction Alert is enabled (defaults to True).
+
+  Hardened against corrupted/non-UTF-8 files and filesystem errors so reading
+  from UI startup or `soundd` can never crash either process.
+  """
   cfg_path = path or stop_prediction_alert_path()
   try:
-    return cfg_path.read_text(encoding="utf-8").strip() != "0"
-  except FileNotFoundError:
-    return True
-  except OSError:
+    return cfg_path.read_bytes().strip() != b"0"
+  except Exception:
     return True
 
 
-def set_stop_prediction_alert_enabled(enabled: bool, path: Path | None = None) -> None:
-  """Persist the Stop Prediction Alert toggle atomically."""
+def set_stop_prediction_alert_enabled(enabled: bool, path: Path | None = None) -> bool:
+  """Persist the Stop Prediction Alert toggle atomically without raising into UI callbacks."""
   cfg_path = path or stop_prediction_alert_path()
-  cfg_path.parent.mkdir(parents=True, exist_ok=True)
   tmp_path = cfg_path.with_name(f".{cfg_path.name}.tmp.{os.getpid()}")
-  tmp_path.write_text("1" if enabled else "0", encoding="utf-8")
-  os.replace(tmp_path, cfg_path)
+  try:
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path.write_bytes(b"1" if enabled else b"0")
+    os.replace(tmp_path, cfg_path)
+    return True
+  except Exception:
+    try:
+      tmp_path.unlink(missing_ok=True)
+    except Exception:
+      pass
+    return False
+
+
+def build_octagon_fan_points(cx: float, cy: float, radius: float) -> list[tuple[float, float]]:
+  """Return triangle-fan vertices for a flat-top octagon with Raylib 2D CCW winding.
+
+  In screen coordinates (+x right, +y down), Raylib 2D triangle fans require
+  negative 2D cross products (decreasing angle) to avoid backface culling.
+  """
+  pts: list[tuple[float, float]] = [(cx, cy)]
+  for k in range(9):
+    theta = -math.pi / 8.0 - k * (math.pi / 4.0)
+    pts.append((cx + radius * math.cos(theta), cy + radius * math.sin(theta)))
+  return pts
 
 
 def _hysteresis(x: float, state: bool, on: float, off: float) -> bool:
@@ -80,7 +107,7 @@ def _ema_update(prev: float, value: float, dt: float, tau: float) -> float:
 
 def get_planned_stop_distance(vx: Sequence[float], px: Sequence[float],
                               stop_speed: float = STOP_SPEED_MS) -> float | None:
-  """Return interpolated forward distance (m) where planned velocity drops below stop_speed."""
+  """Return interpolated forward distance (m, camera frame) where planned velocity drops below stop_speed."""
   n = min(len(vx), len(px))
   if n == 0:
     return None
@@ -103,7 +130,7 @@ def get_planned_stop_distance(vx: Sequence[float], px: Sequence[float],
 
 
 def extract_lead_distances(model_v2, radar_state=None) -> list[float]:
-  """Collect camera-frame lead distances (m) from both modelV2.leadsV3 and radarState."""
+  """Collect camera-frame lead distances (m) from both modelV2.leadsV3 and live radarState."""
   distances: list[float] = []
   if model_v2 is not None:
     leads_v3 = getattr(model_v2, "leadsV3", None)
@@ -163,6 +190,7 @@ class ModelStopDetector:
     v_ego: float,
     lead_distances: Sequence[float],
     now: float,
+    can_chime: bool = True,
   ) -> ModelStopState:
     if self._last_ts is None or now < self._last_ts:
       dt = 0.05
@@ -184,7 +212,8 @@ class ModelStopDetector:
     self._planning_x = _ema_update(self._planning_x, 1.0 if self.planned_d is not None else 0.0, dt, _PLANNING_TAU_S)
     self._planning = _hysteresis(self._planning_x, self._planning, 0.6, 0.2)
 
-    behind_lead = any(d < self.distance_m + RADAR_TO_CAMERA_M + STOP_LEAD_MARGIN_M for d in lead_distances)
+    # Both lead_distances and self.distance_m are already in camera frame.
+    behind_lead = any(d < self.distance_m + STOP_LEAD_MARGIN_M for d in lead_distances)
     self._behind_lead_x = _ema_update(self._behind_lead_x, 1.0 if behind_lead else 0.0, dt, _BEHIND_LEAD_TAU_S)
     self._behind_lead = _hysteresis(self._behind_lead_x, self._behind_lead, 0.6, 0.1)
 
@@ -196,7 +225,8 @@ class ModelStopDetector:
     self.visible = self._planning and not self._behind_lead and (was_visible or appear)
 
     should_chime = False
-    if self.visible and not was_visible and (now - self._last_chime_ts) >= self._chime_cooldown_s:
+    # Only consume the cooldown when playback is actually permitted (`can_chime`).
+    if can_chime and self.visible and not was_visible and (now - self._last_chime_ts) >= self._chime_cooldown_s:
       self._last_chime_ts = now
       should_chime = True
 

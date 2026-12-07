@@ -6,7 +6,7 @@ from openpilot.system.ui.lib.application import gui_app
 from openpilot.selfdrive.ui.layouts.settings.common import restart_needed_callback
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.selfdrive.ui.mici.layouts.settings.initial_cruise_speed import InitialCruiseSpeedButton
-from openpilot.selfdrive.ui.sunnypilot.onroad.model_stop_detector import (
+from openpilot.sunnypilot.common.model_stop_detector import (
   is_stop_prediction_alert_enabled,
   set_stop_prediction_alert_enabled,
 )
@@ -33,8 +33,8 @@ class DrivingLayoutMici(NavScroller):
       "stop prediction alert",
       initial_state=is_stop_prediction_alert_enabled(),
       toggle_callback=set_stop_prediction_alert_enabled,
-      description="Show a stop badge and soft chime when the driving model plans a non-lead stop ahead " +
-                  "(such as a red light or stop sign), even when longitudinal control is off.",
+      description="Show a badge and chime when the driving model plans a non-lead stop ahead, even when longitudinal control is off.\n" +
+                  "Heuristic based on planned trajectory—not a stop-sign or red-light detector, and may appear late at speed or not at all.",
     )
     enable_openpilot = BigParamControl("enable sunnypilot", "OpenpilotEnabledToggle", toggle_callback=restart_needed_callback,
                                        description="Enable to use sunnypilot driver assistance.\n" +

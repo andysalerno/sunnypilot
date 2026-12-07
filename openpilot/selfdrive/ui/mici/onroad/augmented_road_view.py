@@ -286,7 +286,7 @@ class AugmentedRoadView(CameraView):
         self._content_rect,
         right_inset=52 if not show_navigation else 14,
       )
-      self._model_stop_indicator.render(self._content_rect)
+    self._model_stop_indicator.render(self._content_rect, draw=(alert_to_render is None))
 
     if not show_navigation:
       self._confidence_ball.set_hidden(alert_to_render is not None and not not_animating_out)

@@ -6,14 +6,14 @@ disabled (manual driving, stock ACC, or alpha longitudinal) so drivers can see
 in peripheral vision when the model plans to stop for a red light or stop sign.
 No control-path code; reads only `ui_state.sm` already subscribed by the UI.
 """
-import math
 import time
 import raylib_nb as rl
 
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.ui.ui_state import ui_state
-from openpilot.selfdrive.ui.sunnypilot.onroad.model_stop_detector import (
+from openpilot.sunnypilot.common.model_stop_detector import (
   ModelStopDetector,
+  build_octagon_fan_points,
   extract_lead_distances,
   is_stop_prediction_alert_enabled,
 )
@@ -26,19 +26,6 @@ OCTAGON_FILL_COLOR = rl.Color(218, 32, 38, 255)
 OCTAGON_RIM_COLOR = rl.Color(255, 255, 255, 255)
 TEXT_PRIMARY_COLOR = rl.Color(255, 255, 255, 255)
 TEXT_SUBTITLE_COLOR = rl.Color(255, 215, 215, 235)
-
-
-def build_octagon_fan_points(cx: float, cy: float, radius: float) -> list[tuple[float, float]]:
-  """Return triangle-fan vertices for a flat-top STOP octagon with Raylib 2D CCW winding.
-
-  In screen coordinates (+x right, +y down), Raylib 2D triangle fans require
-  negative 2D cross products (decreasing angle) to avoid backface culling.
-  """
-  pts: list[tuple[float, float]] = [(cx, cy)]
-  for k in range(9):
-    theta = -math.pi / 8.0 - k * (math.pi / 4.0)
-    pts.append((cx + radius * math.cos(theta), cy + radius * math.sin(theta)))
-  return pts
 
 
 class ModelStopIndicator:
@@ -59,8 +46,8 @@ class ModelStopIndicator:
 
   def _is_enabled(self, now: float) -> bool:
     if (now - self._last_cfg_check) >= 1.0:
-      self._enabled = is_stop_prediction_alert_enabled()
       self._last_cfg_check = now
+      self._enabled = is_stop_prediction_alert_enabled()
     return self._enabled
 
   def _log_error_once(self, msg: str) -> None:
@@ -77,12 +64,14 @@ class ModelStopIndicator:
     if self._font_semi is None:
       self._font_semi = gui_app.font(FontWeight.SEMI_BOLD)
 
-  def render(self, rect: rl.Rectangle) -> None:
-    """Update stop detector from ui_state.sm and draw a high-contrast STOP badge when active."""
+  def render(self, rect: rl.Rectangle, draw: bool = True) -> None:
+    """Update stop detector from ui_state.sm and draw a high-contrast STOP badge when active.
+
+    Call every onroad frame (with `draw=False` while an alert is active on mici)
+    so dead-reckoned distance and hysteresis stay synced with `soundd`.
+    """
     try:
       if not ui_state.started:
-        return
-      if not ui_state.received_since_started("modelV2") or not ui_state.received_since_started("carState"):
         return
 
       self._ensure_initialized()
@@ -92,8 +81,15 @@ class ModelStopIndicator:
         return
 
       sm = ui_state.sm
+      if (not ui_state.received_since_started("modelV2")
+          or not ui_state.received_since_started("carState")
+          or not sm.alive["modelV2"] or not sm.valid["modelV2"]
+          or not sm.alive["carState"] or not sm.valid["carState"]):
+        self._detector.reset()
+        return
+
       model = sm["modelV2"]
-      radar_state = sm["radarState"] if sm.valid["radarState"] else None
+      radar_state = sm["radarState"] if (sm.alive["radarState"] and sm.valid["radarState"]) else None
       lead_distances = extract_lead_distances(model, radar_state)
 
       state = self._detector.update(
@@ -104,7 +100,7 @@ class ModelStopIndicator:
         lead_distances=lead_distances,
         now=now,
       )
-      if not state.visible:
+      if not state.visible or not draw:
         return
 
       self._draw_stop_card(rect, state.distance_m)
@@ -137,7 +133,8 @@ class ModelStopIndicator:
       sub_font_sz = 22
       pad_x = 24
       gap = 20
-      top_y = rect.y + 44
+      # Sit below the centered 219 px speedometer + unit (abs y ~71..289).
+      top_y = rect.y + 310
       border_w = 4
 
     dist_sz = measure_text_cached(self._font_bold, dist_text, dist_font_sz, 0)

@@ -15,7 +15,7 @@ from openpilot.system import micd
 from openpilot.common.hardware import HARDWARE
 
 from openpilot.sunnypilot.selfdrive.ui.quiet_mode import QuietMode
-from openpilot.selfdrive.ui.sunnypilot.onroad.model_stop_detector import (
+from openpilot.sunnypilot.common.model_stop_detector import (
   ModelStopDetector,
   extract_lead_distances,
   is_stop_prediction_alert_enabled,
@@ -39,12 +39,28 @@ if HARDWARE.get_device_type() == "tizi":
 
 AudibleAlert = log.SelfdriveState.AudibleAlert
 AudibleAlertSP = custom.SelfdriveStateSP.AudibleAlert
+AlertSize = log.SelfdriveState.AlertSize
+
+# soundd-private alert ID for model planned-stop chime (avoids capnp changes and
+# keeps it distinct from Speed Limit Assist's AudibleAlertSP.promptSingleLow).
+MODEL_STOP_CHIME = 1000
+
+
+def _synthesize_model_stop_chime() -> np.ndarray:
+  """Generate a distinct, genuinely soft ~240 ms two-harmonic bell ping (48 kHz mono)."""
+  n = int(0.24 * SAMPLE_RATE)
+  t = np.arange(n, dtype=np.float32) / SAMPLE_RATE
+  envelope = (1.0 - np.exp(-t / 0.008)) * np.exp(-t / 0.08)
+  tone = 0.7 * np.sin(2.0 * math.pi * 880.0 * t) + 0.3 * np.sin(2.0 * math.pi * 1320.0 * t)
+  # Peak ~0.12 / RMS ~0.055 — genuinely quieter than engage.wav (~0.16) and warning.wav (~0.21).
+  return (tone * envelope * 0.14).astype(np.float32)
 
 
 sound_list_sp: dict[int, tuple[str, int | None, float]] = {
   # AudibleAlertSP, file name, play count (none for infinite)
   AudibleAlertSP.promptSingleLow: ("prompt_single_low.wav", 1, MAX_VOLUME),
   AudibleAlertSP.promptSingleHigh: ("prompt_single_high.wav", 1, MAX_VOLUME),
+  MODEL_STOP_CHIME: ("", 1, MAX_VOLUME),
 }
 
 sound_list: dict[int, tuple[str, int | None, float]] = {
@@ -108,6 +124,9 @@ class Soundd(QuietMode):
     # Load all sounds
     for sound in sound_list:
       filename, play_count, volume = sound_list[sound]
+      if sound == MODEL_STOP_CHIME and not filename:
+        self.loaded_sounds[sound] = _synthesize_model_stop_chime()
+        continue
 
       with wave.open(BASEDIR + "/openpilot/selfdrive/assets/sounds/" + filename, 'r') as wavefile:
         assert wavefile.getnchannels() == 1
@@ -190,23 +209,41 @@ class Soundd(QuietMode):
     return sd.OutputStream(channels=1, samplerate=SAMPLE_RATE, callback=self.callback, blocksize=SAMPLE_BUFFER)
 
   def _update_model_stop_chime(self, sm) -> None:
-    """Play a single soft chime when the driving model commits to a non-lead stop.
+    """Play a distinct soft chime when the driving model commits to a non-lead stop.
 
-    Strictly lower priority than any selfdriveState alert: only triggers when
-    no other alert is active, and any real alert immediately interrupts it.
+    Strictly lower priority than any selfdriveState alert (audible or silent):
+    - Never queued when any alert is active or when QuietMode suppresses it
+      (avoiding QuietMode latching `current_alert` and freezing ambient volume).
+    - Immediately cancelled if a silent or audible safety alert activates mid-chime.
     """
     try:
+      has_active_alert = sm.alive['selfdriveState'] and (
+        sm['selfdriveState'].alertSize != AlertSize.none
+        or sm['selfdriveState'].alertSound.raw != AudibleAlert.none
+      )
+      if has_active_alert and self.current_alert == MODEL_STOP_CHIME:
+        self.current_alert = AudibleAlert.none
+        self.current_sound_frame = 0
+        self.pending_stop = False
+
       now = time.monotonic()
       if (now - self._model_stop_cfg_ts) >= 1.0:
-        self._model_stop_enabled = is_stop_prediction_alert_enabled()
         self._model_stop_cfg_ts = now
+        self._model_stop_enabled = is_stop_prediction_alert_enabled()
 
-      if not self._model_stop_enabled or not sm.alive['modelV2'] or not sm.alive['carState']:
+      if (not self._model_stop_enabled
+          or not sm.alive['modelV2'] or not sm.valid['modelV2']
+          or not sm.alive['carState'] or not sm.valid['carState']):
         self._model_stop_detector.reset()
         return
 
       model = sm['modelV2']
-      radar_state = sm['radarState'] if sm.valid['radarState'] else None
+      radar_state = sm['radarState'] if (sm.alive['radarState'] and sm.valid['radarState']) else None
+      can_chime = (
+        not has_active_alert
+        and self.current_alert == AudibleAlert.none
+        and self.should_play_sound(MODEL_STOP_CHIME)
+      )
       state = self._model_stop_detector.update(
         vx=model.velocity.x,
         px=model.position.x,
@@ -214,9 +251,10 @@ class Soundd(QuietMode):
         v_ego=sm['carState'].vEgo,
         lead_distances=extract_lead_distances(model, radar_state),
         now=now,
+        can_chime=can_chime,
       )
-      if state.should_chime and self.current_alert == AudibleAlert.none:
-        self.update_alert(AudibleAlertSP.promptSingleLow)
+      if state.should_chime and can_chime:
+        self.update_alert(MODEL_STOP_CHIME)
     except Exception:
       if not self._model_stop_error_logged:
         self._model_stop_error_logged = True
@@ -227,6 +265,9 @@ class Soundd(QuietMode):
     import sounddevice as sd
     micd.patch_sounddevice(sd)
 
+    # Subscribes directly to modelV2/carState/radarState (1 extra reader/drive,
+    # reset on publisher restart, well under msgq NUM_READERS=25) to avoid
+    # adding a capnp IPC field and breaking prebuilt branch compatibility.
     sm = messaging.SubMaster(['selfdriveState', 'selfdriveStateSP', 'soundPressure', 'modelV2', 'carState', 'radarState'])
 
     with self.get_stream(sd) as stream:
