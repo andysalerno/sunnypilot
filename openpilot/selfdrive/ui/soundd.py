@@ -18,6 +18,7 @@ from openpilot.sunnypilot.selfdrive.ui.quiet_mode import QuietMode
 from openpilot.selfdrive.ui.sunnypilot.onroad.model_stop_detector import (
   ModelStopDetector,
   extract_lead_distances,
+  is_stop_prediction_alert_enabled,
 )
 
 SAMPLE_RATE = 48000
@@ -98,6 +99,8 @@ class Soundd(QuietMode):
     self.spl_filter_weighted = FirstOrderFilter(0, 2.5, FILTER_DT, initialized=False)
     self._model_stop_detector = ModelStopDetector()
     self._model_stop_error_logged = False
+    self._model_stop_enabled = True
+    self._model_stop_cfg_ts = -1e9
 
   def load_sounds(self):
     self.loaded_sounds: dict[int, np.ndarray] = {}
@@ -193,7 +196,12 @@ class Soundd(QuietMode):
     no other alert is active, and any real alert immediately interrupts it.
     """
     try:
-      if not sm.alive['modelV2'] or not sm.alive['carState']:
+      now = time.monotonic()
+      if (now - self._model_stop_cfg_ts) >= 1.0:
+        self._model_stop_enabled = is_stop_prediction_alert_enabled()
+        self._model_stop_cfg_ts = now
+
+      if not self._model_stop_enabled or not sm.alive['modelV2'] or not sm.alive['carState']:
         self._model_stop_detector.reset()
         return
 
@@ -205,7 +213,7 @@ class Soundd(QuietMode):
         model_updated=sm.updated['modelV2'],
         v_ego=sm['carState'].vEgo,
         lead_distances=extract_lead_distances(model, radar_state),
-        now=time.monotonic(),
+        now=now,
       )
       if state.should_chime and self.current_alert == AudibleAlert.none:
         self.update_alert(AudibleAlertSP.promptSingleLow)

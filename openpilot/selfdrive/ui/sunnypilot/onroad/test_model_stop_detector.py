@@ -1,4 +1,6 @@
 import math
+from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import unittest
 
@@ -7,6 +9,8 @@ from openpilot.selfdrive.ui.sunnypilot.onroad.model_stop_detector import (
   ModelStopDetector,
   extract_lead_distances,
   get_planned_stop_distance,
+  is_stop_prediction_alert_enabled,
+  set_stop_prediction_alert_enabled,
 )
 
 
@@ -139,6 +143,20 @@ class TestModelStopDetector(unittest.TestCase):
       if st.should_chime:
         chimes.append(t)
     self.assertEqual(len(chimes), 2)
+
+  def test_stop_prediction_alert_toggle_defaults_true_and_persists(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      cfg = Path(tmpdir) / "nested" / "StopPredictionAlert"
+      # Defaults to enabled when file does not exist
+      self.assertTrue(is_stop_prediction_alert_enabled(cfg))
+
+      set_stop_prediction_alert_enabled(False, cfg)
+      self.assertFalse(is_stop_prediction_alert_enabled(cfg))
+      self.assertEqual(cfg.read_text(encoding="utf-8"), "0")
+
+      set_stop_prediction_alert_enabled(True, cfg)
+      self.assertTrue(is_stop_prediction_alert_enabled(cfg))
+      self.assertEqual(cfg.read_text(encoding="utf-8"), "1")
 
   def test_octagon_fan_winding_order(self):
     # Pure math check without importing raylib_nb

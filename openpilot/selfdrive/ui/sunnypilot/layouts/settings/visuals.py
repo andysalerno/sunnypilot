@@ -6,6 +6,10 @@ See the LICENSE.md file in the root directory for more details.
 """
 from openpilot.common.params import Params
 from openpilot.selfdrive.ui.ui_state import ui_state
+from openpilot.selfdrive.ui.sunnypilot.onroad.model_stop_detector import (
+  is_stop_prediction_alert_enabled,
+  set_stop_prediction_alert_enabled,
+)
 from openpilot.system.ui.lib.multilang import tr, tr_noop
 from openpilot.system.ui.sunnypilot.widgets.list_view import toggle_item_sp, multiple_button_item_sp
 from openpilot.system.ui.widgets.scroller_tici import Scroller
@@ -121,7 +125,16 @@ class VisualsLayout(Widget):
       inline=False
     )
 
-    items = list(self._toggles.values()) + [
+    self._stop_prediction_alert_toggle = toggle_item_sp(
+      title=lambda: tr("Stop Prediction Alert"),
+      description=tr("Show a stop badge and soft chime when the driving model plans a non-lead stop ahead " +
+                     "(such as a red light or stop sign), even when longitudinal control is off."),
+      initial_state=is_stop_prediction_alert_enabled(),
+      callback=set_stop_prediction_alert_enabled,
+      param=None,
+    )
+
+    items = [self._stop_prediction_alert_toggle] + list(self._toggles.values()) + [
       self._chevron_info,
       self._dev_ui_info,
     ]
@@ -149,6 +162,7 @@ class VisualsLayout(Widget):
 
   def show_event(self):
     self._scroller.show_event()
+    self._stop_prediction_alert_toggle.action_item.set_state(is_stop_prediction_alert_enabled())
     if not ui_state.has_longitudinal_control:
       self._chevron_info.set_description(tr(CHEVRON_INFO_DESCRIPTION["disabled"]))
       self._chevron_info.show_description(True)

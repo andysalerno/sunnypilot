@@ -1,11 +1,15 @@
 from openpilot.cereal import log
 
 from openpilot.system.ui.widgets.scroller import NavScroller
-from openpilot.selfdrive.ui.mici.widgets.button import BigParamControl, BigMultiParamToggle
+from openpilot.selfdrive.ui.mici.widgets.button import BigParamControl, BigMultiParamToggle, BigToggle
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.selfdrive.ui.layouts.settings.common import restart_needed_callback
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.selfdrive.ui.mici.layouts.settings.initial_cruise_speed import InitialCruiseSpeedButton
+from openpilot.selfdrive.ui.sunnypilot.onroad.model_stop_detector import (
+  is_stop_prediction_alert_enabled,
+  set_stop_prediction_alert_enabled,
+)
 
 PERSONALITY_TO_INT = log.LongitudinalPersonality.schema.enumerants
 
@@ -25,6 +29,13 @@ class DrivingLayoutMici(NavScroller):
                                  description="Warn when you drift across a detected lane line.\n" +
                                              "Only above 31 mph (50 km/h), with no turn signal.")
     always_on_dm_toggle = BigParamControl("always-on driver monitor", "AlwaysOnDM", description="Monitor the driver even when sunnypilot is not engaged.")
+    self._stop_prediction_alert_toggle = BigToggle(
+      "stop prediction alert",
+      initial_state=is_stop_prediction_alert_enabled(),
+      toggle_callback=set_stop_prediction_alert_enabled,
+      description="Show a stop badge and soft chime when the driving model plans a non-lead stop ahead " +
+                  "(such as a red light or stop sign), even when longitudinal control is off.",
+    )
     enable_openpilot = BigParamControl("enable sunnypilot", "OpenpilotEnabledToggle", toggle_callback=restart_needed_callback,
                                        description="Enable to use sunnypilot driver assistance.\n" +
                                                    "Disable to use your car's stock driver assistance.")
@@ -33,6 +44,7 @@ class DrivingLayoutMici(NavScroller):
     self._scroller.add_widgets([
       self._personality_toggle,
       self._initial_cruise_speed,
+      self._stop_prediction_alert_toggle,
       always_on_dm_toggle,
       ldw_toggle,
       enable_openpilot,
@@ -77,3 +89,4 @@ class DrivingLayoutMici(NavScroller):
     # Refresh toggles from params to mirror external changes
     for key, item in self._refresh_toggles:
       item.set_checked(ui_state.params.get_bool(key))
+    self._stop_prediction_alert_toggle.set_checked(is_stop_prediction_alert_enabled())

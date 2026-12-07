@@ -15,6 +15,8 @@ stop signs, and other non-lead stops.
 from collections.abc import Sequence
 from dataclasses import dataclass
 import math
+import os
+from pathlib import Path
 
 STOP_SPEED_MS = 1.0                 # m/s planned velocity threshold considered a stop
 STOP_APPEAR_DISTANCE_M = (8.0, 50.0)  # m ahead to initially surface a planned stop
@@ -27,6 +29,44 @@ _PLANNING_TAU_S = 0.3
 _BEHIND_LEAD_TAU_S = 0.3
 _MIN_DT_S = 0.005
 _MAX_DT_S = 0.25
+
+
+def stop_prediction_alert_path() -> Path:
+  """Persistent file path for the Stop Prediction Alert toggle.
+
+  Stored outside `libparams_c.so` so prebuilt `staging`/`ioniqpilot` branches
+  require zero C++ / `params_keys.h` rebuilds.
+  """
+  try:
+    from openpilot.common.hardware import PC
+    from openpilot.common.hardware.hw import Paths
+    if PC:
+      return Path(Paths.comma_home()) / "StopPredictionAlert"
+  except Exception:
+    pass
+  if os.path.exists("/data"):
+    return Path("/data/community/StopPredictionAlert")
+  return Path.home() / ".comma" / "StopPredictionAlert"
+
+
+def is_stop_prediction_alert_enabled(path: Path | None = None) -> bool:
+  """Return whether Stop Prediction Alert is enabled (defaults to True)."""
+  cfg_path = path or stop_prediction_alert_path()
+  try:
+    return cfg_path.read_text(encoding="utf-8").strip() != "0"
+  except FileNotFoundError:
+    return True
+  except OSError:
+    return True
+
+
+def set_stop_prediction_alert_enabled(enabled: bool, path: Path | None = None) -> None:
+  """Persist the Stop Prediction Alert toggle atomically."""
+  cfg_path = path or stop_prediction_alert_path()
+  cfg_path.parent.mkdir(parents=True, exist_ok=True)
+  tmp_path = cfg_path.with_name(f".{cfg_path.name}.tmp.{os.getpid()}")
+  tmp_path.write_text("1" if enabled else "0", encoding="utf-8")
+  os.replace(tmp_path, cfg_path)
 
 
 def _hysteresis(x: float, state: bool, on: float, off: float) -> bool:

@@ -15,6 +15,7 @@ from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.selfdrive.ui.sunnypilot.onroad.model_stop_detector import (
   ModelStopDetector,
   extract_lead_distances,
+  is_stop_prediction_alert_enabled,
 )
 from openpilot.system.ui.lib.application import FontWeight, gui_app
 from openpilot.system.ui.lib.text_measure import measure_text_cached
@@ -48,10 +49,19 @@ class ModelStopIndicator:
     self._font_bold = None
     self._font_semi = None
     self._error_logged = False
+    self._enabled = True
+    self._last_cfg_check = -1e9
 
   def _on_offroad_transition(self) -> None:
     self._detector.reset()
     self._error_logged = False
+    self._last_cfg_check = -1e9
+
+  def _is_enabled(self, now: float) -> bool:
+    if (now - self._last_cfg_check) >= 1.0:
+      self._enabled = is_stop_prediction_alert_enabled()
+      self._last_cfg_check = now
+    return self._enabled
 
   def _log_error_once(self, msg: str) -> None:
     if not self._error_logged:
@@ -76,6 +86,11 @@ class ModelStopIndicator:
         return
 
       self._ensure_initialized()
+      now = time.monotonic()
+      if not self._is_enabled(now):
+        self._detector.reset()
+        return
+
       sm = ui_state.sm
       model = sm["modelV2"]
       radar_state = sm["radarState"] if sm.valid["radarState"] else None
@@ -87,7 +102,7 @@ class ModelStopIndicator:
         model_updated=sm.updated["modelV2"],
         v_ego=sm["carState"].vEgo,
         lead_distances=lead_distances,
-        now=time.monotonic(),
+        now=now,
       )
       if not state.visible:
         return
